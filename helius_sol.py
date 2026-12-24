@@ -2,20 +2,16 @@ import os
 import time
 import requests
 from threading import Lock
-from dotenv import load_dotenv
-import threading
-load_dotenv()
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ── Config ─────────────────────────────────────────────────────────────────────
 
 API_KEY  = os.environ.get("HELIUS_API_KEY", "API-KEY")
-
 API_URL  = f"https://mainnet.helius-rpc.com/?api-key={API_KEY}"
 OUT_FILE = "active_wallets.txt"
 
 RUNNER_WORKERS = 2   # parallel programs  \
-BATCH_WORKERS  = 2 #
+BATCH_WORKERS  = 5   # parallel tx fetches  → 10 concurrent requests total (free tier safe)
 SIG_LIMIT      = 1000
 
 PROGRAMS = {
@@ -50,24 +46,6 @@ PROGRAMS = {
 # ── Shared state ───────────────────────────────────────────────────────────────
 
 seen_lock = Lock()
-rate_lock = threading.Lock()
-
-last_request_time = 0
-REQUEST_INTERVAL = 0.125
-
-def wait_for_slot():
-    global last_request_time
-
-    with rate_lock:
-        now = time.monotonic()
-
-        wait = REQUEST_INTERVAL - (now - last_request_time)
-
-        if wait > 0:
-            time.sleep(wait)
-
-        last_request_time = time.monotonic()
-
 
 # ── Core functions ─────────────────────────────────────────────────────────────
 
@@ -89,13 +67,7 @@ def get_signatures(program_address):
         "params": [program_address, {"limit": SIG_LIMIT}]
     }
     try:
-        wait_for_slot()
         r = requests.post(API_URL, json=payload, headers={"Content-Type": "application/json"}, timeout=10)
-
-        if r.status_code != 200:
-            print("Signature request failed:", r.status_code, r.text)
-            return []
-
         results = r.json().get("result", [])
         return [item["signature"] for item in results if item.get("err") is None]
     except Exception as e:
@@ -108,29 +80,25 @@ def fetch_single(sig):
     payload = {
         "jsonrpc": "2.0", "id": 1,
         "method": "getTransaction",
-        "params": [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}]
+        "params": [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}]
     }
 
     retries = 0
     while retries < 5:
         try:
-            wait_for_slot()
             r = requests.post(API_URL, json=payload, headers={"Content-Type": "application/json"}, timeout=10)
-            if r.status_code == 429:
-                #wait = 2 ** retries
-                wait = int(r.headers.get("Retry-After", 1))
-                print("\n429 RESPONSE:")
-                print("Body:", r.text)
-                print("Headers:", dict(r.headers))
-                time.sleep(wait)
-                retries +=1
-                continue
-
-            r.raise_for_status()
             result = r.json()
         except Exception as e:
             print(f"\n  Request failed: {e}")
             time.sleep(2)
+            retries += 1
+            continue
+
+        # rate limit
+        if isinstance(result, dict) and result.get("error", {}).get("code") == -32413:
+            wait = 2 ** retries
+            print(f"\n  Rate limited — waiting {wait}s")
+            time.sleep(wait)
             retries += 1
             continue
 
